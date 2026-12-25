@@ -162,3 +162,10 @@ def test_excel_keeps_codes_as_text(capsys, tmp_path):
     assert [r["seller_item_id"] for r in rows] == ['="0012"', '="12-05"', "A-7"]
     _, plain, _ = run(capsys, source, "--lines")
     assert next(csv.DictReader(io.StringIO(plain)))["customer_tax_id"] == "0123456789"
+
+
+def test_a_folder_without_invoices_says_so(tmp_path, capsys):
+    (tmp_path / "notes.txt").write_text("x")
+    code, out, err = run(capsys, tmp_path, "--check")
+    assert (code, out) == (0, "")
+    assert "no .xml or .zip file" in err
