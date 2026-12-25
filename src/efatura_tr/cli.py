@@ -16,7 +16,7 @@ from pathlib import Path
 from . import __version__
 from .check import ERROR, Issue
 from .model import Invoice, Line
-from .reader import iter_invoices
+from .reader import invoice_files, iter_invoices
 
 KURUS = Decimal("0.01")
 
@@ -25,12 +25,9 @@ def _expand(paths: list[str]) -> Iterator[Path]:
     for raw in paths:
         path = Path(raw)
         if path.is_dir():
-            found = False
-            for child in sorted(path.rglob("*")):
-                if child.is_file() and child.suffix.lower() in (".xml", ".zip"):
-                    found = True
-                    yield child
-            if not found:
+            files = invoice_files(path)
+            yield from files
+            if not files:
                 print(f"efatura-tr: {path}: no .xml or .zip file in this folder", file=sys.stderr)
         else:
             yield path

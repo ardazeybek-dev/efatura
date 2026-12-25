@@ -4,10 +4,13 @@ import base64
 import csv
 import io
 import json
+import os
+import subprocess
 import zipfile
 
 from conftest import GIB, make_invoice
 
+from efatura_tr import iter_invoices
 from efatura_tr.cli import main
 
 
@@ -169,3 +172,19 @@ def test_a_folder_without_invoices_says_so(tmp_path, capsys):
     code, out, err = run(capsys, tmp_path, "--check")
     assert (code, out) == (0, "")
     assert "no .xml or .zip file" in err
+
+
+def test_a_link_to_a_folder_does_not_repeat_invoices(capsys, tmp_path):
+    (tmp_path / "f.xml").write_bytes((GIB / "TEVKIFAT.xml").read_bytes())
+    loop = tmp_path / "loop"
+    if os.name == "nt":
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(loop), str(tmp_path)], check=True)
+    else:
+        loop.symlink_to(tmp_path, target_is_directory=True)
+    capsys.readouterr()
+    try:
+        _, out, _ = run(capsys, tmp_path)
+        assert out.count("SRM2012000086985") == 1
+        assert len(list(iter_invoices(tmp_path))) == 1
+    finally:
+        loop.rmdir() if os.name == "nt" else loop.unlink()
