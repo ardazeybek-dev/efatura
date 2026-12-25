@@ -12,9 +12,11 @@ import os
 import re
 import xml.etree.ElementTree as ET
 import zipfile
-from collections.abc import Iterable, Iterator
+import zlib
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import IO, Union
+from xml.parsers import expat
 
 from .errors import InvoiceError, UnsafeXMLError
 from .model import Invoice
@@ -26,107 +28,158 @@ MAX_XML_BYTES = 200 * 1024 * 1024
 """Largest XML document read, archive members included (embedded PDFs make invoices big)."""
 MAX_ZIP_MEMBERS = 10_000
 
-# Whitespace, XML declaration, processing instructions and comments may come
-# before the root element. Anything else starting with "<!" is a DOCTYPE.
-_PROLOG = re.compile(rb"\s+|<\?.*?\?>|<!--.*?-->", re.S)
-_PROLOG_STR = re.compile(r"\s+|<\?.*?\?>|<!--.*?-->", re.S)
+OnError = Callable[[InvoiceError], None]
 
 
 def _reject_doctype(data: bytes) -> None:
-    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
-        text = data.decode("utf-16")
-        pos = 0
-        while m := _PROLOG_STR.match(text, pos):
-            pos = m.end()
-        if text.startswith("<!", pos):
-            raise UnsafeXMLError("the XML declares a DOCTYPE, which invoices never need")
-        return
-    pos = 3 if data.startswith(b"\xef\xbb\xbf") else 0
-    while m := _PROLOG.match(data, pos):
-        pos = m.end()
-    if data.startswith(b"<!", pos):
+    """Runs the parser as far as the root element. Asking the parser itself, and not a pattern,
+    means the answer is right in every encoding it can read."""
+    parser = expat.ParserCreate()
+    root_seen = False
+
+    def on_doctype(*_: object) -> None:
         raise UnsafeXMLError("the XML declares a DOCTYPE, which invoices never need")
 
+    def on_root(*_: object) -> None:
+        nonlocal root_seen
+        root_seen = True
 
-def parse_xml(data: bytes, source: str | None = None) -> list[Invoice]:
-    """Every invoice in one XML document: a bare ``<Invoice>`` or a GIB envelope holding several."""
-    if len(data) > MAX_XML_BYTES:
-        raise InvoiceError(f"{source or 'XML'} is larger than {MAX_XML_BYTES} bytes")
-    _reject_doctype(data)
+    parser.StartDoctypeDeclHandler = on_doctype
+    parser.StartElementHandler = on_root
     try:
-        root = ET.fromstring(data)
-    except ET.ParseError as exc:
-        raise InvoiceError(f"{source or 'input'} is not valid XML: {exc}") from None
-    elements = [root] if root.tag == INVOICE_TAG else list(root.iter(INVOICE_TAG))
-    return [parse_invoice(el, source) for el in elements]
+        for start in range(0, len(data), 65536):
+            parser.Parse(data[start : start + 65536], False)
+            if root_seen:
+                return
+    except UnsafeXMLError:
+        raise
+    except (expat.ExpatError, LookupError, ValueError):
+        return  # not XML at all, which the real parse reports
 
 
-def _read_zip(file: str | IO[bytes], name: str) -> Iterator[Invoice]:
+def _fail(error: InvoiceError, on_error: OnError | None) -> None:
+    if on_error is None:
+        raise error from None
+    on_error(error)
+
+
+def parse_xml(
+    data: bytes, source: str | None = None, on_error: OnError | None = None
+) -> list[Invoice]:
+    """Every invoice in one XML document: a bare ``<Invoice>`` or a GIB envelope holding several."""
+    try:
+        if len(data) > MAX_XML_BYTES:
+            raise InvoiceError(f"{source or 'XML'} is larger than {MAX_XML_BYTES} bytes")
+        try:
+            _reject_doctype(data)
+        except UnsafeXMLError as exc:
+            raise UnsafeXMLError(f"{source}: {exc}" if source else str(exc)) from None
+        try:
+            root = ET.fromstring(data)
+        except (ET.ParseError, LookupError, ValueError) as exc:
+            # The last two are about encodings: an unknown name, or one the parser cannot read.
+            raise InvoiceError(f"{source or 'input'} is not valid XML: {exc}") from None
+    except InvoiceError as exc:
+        _fail(exc, on_error)
+        return []
+    invoices = []
+    for el in [root] if root.tag == INVOICE_TAG else root.iter(INVOICE_TAG):
+        try:
+            invoices.append(parse_invoice(el, source))
+        except InvoiceError as exc:
+            _fail(exc, on_error)
+    return invoices
+
+
+def _read_member(archive: zipfile.ZipFile, info: zipfile.ZipInfo, label: str) -> bytes:
+    if info.flag_bits & 1:
+        raise InvoiceError(f"{label} is protected with a password")
+    if info.file_size > MAX_XML_BYTES:
+        raise InvoiceError(f"{label} is larger than {MAX_XML_BYTES} bytes")
+    try:
+        with archive.open(info) as fh:
+            return fh.read(MAX_XML_BYTES + 1)
+    except (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError, RuntimeError) as exc:
+        raise InvoiceError(f"{label} cannot be unpacked: {exc}") from None
+
+
+def _read_zip(file: str | IO[bytes], name: str, on_error: OnError | None) -> Iterator[Invoice]:
     try:
         archive = zipfile.ZipFile(file)
     except zipfile.BadZipFile:
-        raise InvoiceError(f"{name} is not a valid ZIP file") from None
+        _fail(InvoiceError(f"{name} is not a valid ZIP file"), on_error)
+        return
     with archive:
         members = [i for i in archive.infolist() if not i.is_dir()]
         if len(members) > MAX_ZIP_MEMBERS:
-            raise InvoiceError(f"{name} has more than {MAX_ZIP_MEMBERS} files")
+            _fail(InvoiceError(f"{name} has more than {MAX_ZIP_MEMBERS} files"), on_error)
+            return
         for info in sorted(members, key=lambda i: i.filename):
             lower = info.filename.lower()
+            if not lower.endswith((".xml", ".zip")):
+                continue
             label = f"{name}!{info.filename}"
+            try:
+                data = _read_member(archive, info, label)
+            except InvoiceError as exc:
+                _fail(exc, on_error)
+                continue
             if lower.endswith(".zip"):
-                if info.file_size > MAX_XML_BYTES:
-                    raise InvoiceError(f"{label} is larger than {MAX_XML_BYTES} bytes")
-                yield from _read_zip(io.BytesIO(archive.read(info)), label)
-            elif lower.endswith(".xml"):
-                if info.file_size > MAX_XML_BYTES:
-                    raise InvoiceError(f"{label} is larger than {MAX_XML_BYTES} bytes")
-                with archive.open(info) as fh:
-                    data = fh.read(MAX_XML_BYTES + 1)
-                yield from parse_xml(data, label)
+                yield from _read_zip(io.BytesIO(data), label, on_error)
+            else:
+                yield from parse_xml(data, label, on_error)
 
 
-def _iter_path(path: Path) -> Iterator[Invoice]:
+def _iter_path(path: Path, on_error: OnError | None) -> Iterator[Invoice]:
     if path.is_dir():
         for child in sorted(path.rglob("*")):
             if child.is_file() and child.suffix.lower() in (".xml", ".zip"):
-                yield from _iter_path(child)
+                yield from _iter_path(child, on_error)
         return
     name = str(path)
     with open(path, "rb") as fh:
         head = fh.read(4)
         fh.seek(0)
         if head.startswith(b"PK\x03\x04"):
-            yield from _read_zip(fh, name)
+            yield from _read_zip(fh, name, on_error)
             return
         data = fh.read(MAX_XML_BYTES + 1)
-    yield from parse_xml(data, name)
+    yield from parse_xml(data, name, on_error)
 
 
-def iter_invoices(source: Source | Iterable[Source]) -> Iterator[Invoice]:
+def iter_invoices(
+    source: Source | Iterable[Source], on_error: OnError | None = None
+) -> Iterator[Invoice]:
     """Yield every invoice found in ``source``, lazily.
 
     ``source`` is a path to an ``.xml`` file, a ``.zip`` archive or a folder
     (searched recursively), raw ``bytes``, XML text, a binary file object, or a
     list of any of these.
+
+    The first unreadable document raises :class:`InvoiceError`. With ``on_error``
+    the error goes to that function instead and reading goes on, so one broken
+    file does not cost you the rest of the archive.
     """
     if isinstance(source, (list, tuple)):
         for item in source:
-            yield from iter_invoices(item)
+            yield from iter_invoices(item, on_error)
         return
     if isinstance(source, bytes):
         if source.startswith(b"PK\x03\x04"):
-            yield from _read_zip(io.BytesIO(source), "<bytes>")
+            yield from _read_zip(io.BytesIO(source), "<bytes>", on_error)
         else:
-            yield from parse_xml(source)
+            yield from parse_xml(source, None, on_error)
         return
     if isinstance(source, str) and source.lstrip("﻿ \t\r\n").startswith("<"):
-        yield from parse_xml(_restate(source))
+        yield from parse_xml(_restate(source), None, on_error)
         return
     if hasattr(source, "read"):
         data = source.read()
-        yield from iter_invoices(data if isinstance(data, bytes) else data.encode("utf-8"))
+        if isinstance(data, str):
+            data = _restate(data)
+        yield from iter_invoices(data, on_error)
         return
-    yield from _iter_path(Path(source))
+    yield from _iter_path(Path(source), on_error)
 
 
 def _restate(text: str) -> bytes:

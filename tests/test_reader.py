@@ -87,6 +87,8 @@ def test_doctype_is_refused(payload):
         efatura_tr.read(payload)
     with pytest.raises(UnsafeXMLError):
         efatura_tr.read(payload.encode("utf-16"))
+    with pytest.raises(UnsafeXMLError):  # no byte order mark, the parser still recognises it
+        efatura_tr.read_all(payload.replace("?>", " encoding='UTF-16'?>", 1).encode("utf-16-le"))
 
 
 def test_utf16_and_bom_and_turkish_codepage():
@@ -130,8 +132,84 @@ def test_missing_totals_and_bad_numbers():
 
 @pytest.mark.parametrize(
     ("written", "value"),
-    [("1,234.56", "1234.56"), ("1,234", "1234"), ("12,50", "12.50"), (" 7 ", "7")],
+    [
+        ("1,234.56", "1234.56"),
+        ("1,234", "1234"),
+        ("12,50", "12.50"),
+        (" 7 ", "7"),
+        ("0,500", "0.500"),
+        ("1.234,56", "1234.56"),
+        ("1.234.567,89", "1234567.89"),
+        ("-1,234", "-1234"),
+        ("0.500", "0.500"),
+    ],
 )
 def test_number_formats(written, value):
     xml = make_invoice().replace(">1000</cbc:PriceAmount>", f">{written}</cbc:PriceAmount>")
     assert efatura_tr.read(xml).lines[0].unit_price == Decimal(value)
+
+
+@pytest.mark.parametrize("written", ["1E+30", "9" * 30, "1,23.45", "NaN"])
+def test_amounts_nobody_writes_are_refused(written):
+    xml = make_invoice().replace(">1000</cbc:PriceAmount>", f">{written}</cbc:PriceAmount>")
+    with pytest.raises(InvoiceError, match="is not a number"):
+        efatura_tr.read(xml)
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        "<a/>".encode("utf-16") + b"\0",
+        b'<?xml version="1.0" encoding="xyz"?><a/>',
+        b'<?xml version="1.0" encoding="gb2312"?><a/>',
+    ],
+)
+def test_unreadable_encodings_raise_invoice_error(data):
+    with pytest.raises(InvoiceError, match="not valid XML"):
+        efatura_tr.read(data)
+
+
+def test_text_file_object_ignores_the_declared_encoding():
+    xml = make_invoice().replace('encoding="UTF-8"', 'encoding="ISO-8859-9"')
+    assert efatura_tr.read(io.StringIO(xml)).supplier.name == "Deneme Satıcı A.Ş."
+
+
+def _encrypted(path):
+    """Sets the "encrypted" flag, which is all a reader without the password can see."""
+    raw = bytearray(path.read_bytes())
+    for signature, offset in ((b"PK\x03\x04", 6), (b"PK\x01\x02", 8)):
+        at = raw.find(signature)
+        while at >= 0:
+            raw[at + offset] |= 1
+            at = raw.find(signature, at + 4)
+    path.write_bytes(raw)
+
+
+def test_password_protected_zip(tmp_path):
+    archive = tmp_path / "sifreli.zip"
+    with zipfile.ZipFile(archive, "w") as z:
+        z.writestr("fatura.xml", make_invoice())
+    _encrypted(archive)
+    with pytest.raises(InvoiceError, match="password"):
+        efatura_tr.read_all(archive)
+
+
+def test_damaged_zip_member(tmp_path):
+    archive = tmp_path / "x.zip"
+    with zipfile.ZipFile(archive, "w") as z:
+        z.writestr("fatura.xml", make_invoice())
+    archive.write_bytes(archive.read_bytes().replace(b"ABC2024", b"ABD2024"))
+    with pytest.raises(InvoiceError, match="fatura.xml"):
+        efatura_tr.read_all(archive)
+
+
+def test_on_error_keeps_the_rest(tmp_path):
+    archive = tmp_path / "ay.zip"
+    with zipfile.ZipFile(archive, "w") as z:
+        z.writestr("1.xml", make_invoice(number="ABC2024000000001"))
+        z.writestr("2.xml", "<broken")
+        z.writestr("3.xml", make_invoice(number="ABC2024000000003"))
+    errors = []
+    found = list(efatura_tr.iter_invoices(archive, on_error=errors.append))
+    assert [i.number for i in found] == ["ABC2024000000001", "ABC2024000000003"]
+    assert len(errors) == 1 and "2.xml" in str(errors[0])

@@ -25,7 +25,7 @@ from .model import (
 from .names import tax_name, unit_name
 from .reader import iter_invoices, parse_xml, read, read_all
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "ERROR",

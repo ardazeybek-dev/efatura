@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import base64
 import csv
 import io
 import json
+import zipfile
 
 from conftest import GIB, make_invoice
 
@@ -107,3 +109,56 @@ def test_attachments(capsys, tmp_path):
     assert code == 0
     assert saved.read_bytes().startswith(b"<?xml")
     assert "saved" in err
+
+
+def test_one_broken_file_in_a_zip_does_not_hide_the_rest(capsys, tmp_path):
+    with zipfile.ZipFile(tmp_path / "ay.zip", "w") as z:
+        z.writestr("1.xml", "<broken")
+        z.writestr("2.xml", make_invoice())
+    code, out, err = run(capsys, tmp_path, "--check")
+    assert code == 2
+    assert "1.xml" in err
+    assert "ABC2024000000001: ok" in out
+
+
+def test_a_file_without_an_invoice_is_mentioned(capsys, tmp_path):
+    (tmp_path / "yanit.xml").write_text("<ApplicationResponse/>", encoding="utf-8")
+    code, out, err = run(capsys, tmp_path, "--check")
+    assert (code, out) == (0, "")
+    assert "yanit.xml: no invoice in this file" in err
+
+
+def test_attachments_of_two_sellers_with_the_same_number(capsys, tmp_path):
+    def invoice(content: str) -> str:
+        data = base64.b64encode(content.encode()).decode()
+        extra = (
+            "<cac:AdditionalDocumentReference><cbc:ID>1</cbc:ID><cac:Attachment>"
+            '<cbc:EmbeddedDocumentBinaryObject filename="a.xslt">'
+            f"{data}</cbc:EmbeddedDocumentBinaryObject></cac:Attachment>"
+            "</cac:AdditionalDocumentReference>"
+        )
+        return make_invoice(number="GIB2024000000001", extra=extra)
+
+    (tmp_path / "a.xml").write_text(invoice("first"), encoding="utf-8")
+    (tmp_path / "b.xml").write_text(invoice("second"), encoding="utf-8")
+    folder = tmp_path / "out"
+    for _ in range(2):  # a second run finds its own files and adds nothing
+        run(capsys, tmp_path / "a.xml", tmp_path / "b.xml", "--attachments", folder)
+        assert sorted(p.read_text() for p in folder.iterdir()) == ["first", "second"]
+
+
+def test_excel_keeps_codes_as_text(capsys, tmp_path):
+    names = [("=1+1", "0012"), ("Vida 3-5", "12-05"), ("Kalem", "A-7")]
+    lines = [{"qty": "1", "price": "10", "name": n, "unit": "C62"} for n, _ in names]
+    xml = make_invoice(lines=lines, customer_id="0123456789")
+    for n, (_, code) in enumerate(names, 1):
+        xml = xml.replace(f">SKU-{n}<", f">{code}<")
+    source = tmp_path / "a.xml"
+    source.write_text(xml, encoding="utf-8")
+    _, out, _ = run(capsys, source, "--lines", "--excel")
+    rows = list(csv.DictReader(io.StringIO(out.lstrip("\ufeff")), delimiter=";"))
+    assert rows[0]["customer_tax_id"] == '="0123456789"'
+    assert [r["item"] for r in rows] == ['="=1+1"', "Vida 3-5", "Kalem"]
+    assert [r["seller_item_id"] for r in rows] == ['="0012"', '="12-05"', "A-7"]
+    _, plain, _ = run(capsys, source, "--lines")
+    assert next(csv.DictReader(io.StringIO(plain)))["customer_tax_id"] == "0123456789"

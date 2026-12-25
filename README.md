@@ -53,7 +53,7 @@ invoice, with a matrah and KDV column for every rate that occurs:
 
 ```bash
 efatura-tr indirilenler/ --csv -o faturalar.csv
-efatura-tr indirilenler/ --excel -o faturalar.csv   # ';' + decimal comma + BOM for Turkish Excel
+efatura-tr indirilenler/ --excel -o faturalar.csv   # for Turkish Excel, codes stay text
 efatura-tr indirilenler/ --lines -o kalemler.csv    # one row per invoice line
 efatura-tr fatura.xml --json                        # everything, as JSON
 efatura-tr fatura.xml --attachments gorunum/        # save the embedded XSLT / PDF
@@ -146,7 +146,12 @@ in [`tests/test_gib_samples.py`](tests/test_gib_samples.py).
 Invoices come from outside, so the XML is treated as untrusted. Any document
 with a `DOCTYPE` is refused before parsing (UBL never uses one, and it is how
 entity-expansion and XXE attacks work), XML and ZIP members are size-limited,
-and nothing is fetched over the network.
+and nothing is fetched over the network. With `--excel`, a name that starts like a
+formula is written as text, so an invoice cannot run anything in your spreadsheet.
+
+One broken or password-protected file does not stop the others: the command line
+names it on stderr and exits with 2, and `iter_invoices(source, on_error=...)` does
+the same in code.
 
 Real invoices contain tax numbers, national ID numbers and addresses, which are
 personal data under KVKK. The repository's `.gitignore` blocks `*.xml`, `*.zip`,

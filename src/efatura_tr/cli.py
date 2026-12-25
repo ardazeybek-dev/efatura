@@ -15,7 +15,6 @@ from pathlib import Path
 
 from . import __version__
 from .check import ERROR, Issue
-from .errors import InvoiceError
 from .model import Invoice, Line
 from .reader import iter_invoices
 
@@ -271,20 +270,40 @@ def _line_row(inv: Invoice, line: Line) -> dict:
     }
 
 
-def _cell(value, excel: bool) -> str:
+# Excel turns 0123456789 into 123456789 and 12-05 into a date. ="..." keeps them as they are.
+_CODE_COLUMNS = {
+    "number",
+    "supplier_tax_id",
+    "customer_tax_id",
+    "seller_item_id",
+    "billing_reference",
+}
+_EXCEL_REWRITES = re.compile(r"0[0-9]+|[0-9]{12,}|[0-9]+[eE][0-9]+|[0-9]+([-/.][0-9]+)+")
+
+
+def _excel_text(value: str, column: str) -> str:
+    # A name from somebody else's invoice must not run as a formula either.
+    if value.startswith(("=", "+", "-", "@", "\t", "\r")) or (
+        column in _CODE_COLUMNS and _EXCEL_REWRITES.fullmatch(value)
+    ):
+        return '="' + value.replace('"', '""') + '"'
+    return value
+
+
+def _cell(value, excel: bool, column: str) -> str:
     if value is None:
         return ""
     if isinstance(value, Decimal):
         text = format(value, "f")  # as written in the invoice: 25216.50 stays 25216.50
         return text.replace(".", ",") if excel else text
-    return str(value)
+    return _excel_text(str(value), column) if excel else str(value)
 
 
 def write_csv(rows: list[dict], columns: list[str], out, excel: bool) -> None:
     writer = csv.writer(out, delimiter=";" if excel else ",", lineterminator="\n")
     writer.writerow(columns)
     for row in rows:
-        writer.writerow([_cell(row.get(c), excel) for c in columns])
+        writer.writerow([_cell(row.get(c), excel, c) for c in columns])
 
 
 # ---------------------------------------------------------------- attachments
@@ -306,6 +325,11 @@ def save_attachments(inv: Invoice, folder: Path) -> list[Path]:
     for n, att in enumerate(inv.attachments, 1):
         name = f"{stem}{'' if len(inv.attachments) == 1 else f'-{n}'}{_extension(att)}"
         target = folder / name
+        # Numbers are unique per seller only: every seller on GIB's portal has a GIB2024000000001.
+        copy = 2
+        while target.exists() and target.read_bytes() != att.data:
+            target = folder / f"{Path(name).stem} ({copy}){Path(name).suffix}"
+            copy += 1
         target.write_bytes(att.data)
         written.append(target)
     return written
@@ -351,12 +375,18 @@ def main(argv: list[str] | None = None) -> int:
     invoices: list[tuple[Invoice, list[Issue]]] = []
     failed = False
     for path in _expand(args.paths):
+        errors: list[Exception] = []
+        before = len(invoices)
         try:
-            for inv in iter_invoices(path):
+            for inv in iter_invoices(path, on_error=errors.append):
                 invoices.append((inv, inv.check()))
-        except (InvoiceError, OSError) as exc:
+        except OSError as exc:
+            errors.append(exc)
+        for exc in errors:
             print(f"efatura-tr: {path}: {exc}", file=sys.stderr)
             failed = True
+        if not errors and len(invoices) == before:
+            print(f"efatura-tr: {path}: no invoice in this file", file=sys.stderr)
 
     if args.attachments:
         for inv, _ in invoices:

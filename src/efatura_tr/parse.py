@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import xml.etree.ElementTree as ET
 from datetime import date
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 
 from .errors import InvoiceError
 from .model import (
@@ -29,7 +29,10 @@ NS = {
 }
 INVOICE_TAG = f"{{{INVOICE_NS}}}Invoice"
 
-_THOUSANDS = re.compile(r"\d{1,3}(,\d{3})+(\.\d+)?")
+_PLAIN = re.compile(r"[+-]?([0-9]+([.,][0-9]*)?|[.,][0-9]+)")
+_ENGLISH = re.compile(r"[+-]?[1-9][0-9]{0,2}(,[0-9]{3})+(\.[0-9]+)?")  # 1,234.56, GIB allows it
+_TURKISH = re.compile(r"[+-]?[1-9][0-9]{0,2}(\.[0-9]{3})+,[0-9]+")  # 1.234,56
+_LARGEST = 20  # digits before the decimal point, far above any real amount
 
 
 def _text(el: ET.Element | None, path: str | None = None) -> str | None:
@@ -50,16 +53,17 @@ def _decimal(el: ET.Element | None, path: str | None = None) -> Decimal | None:
     if raw is None:
         return None
     value = raw.replace(" ", "")
-    if "," in value and ("." in value or _THOUSANDS.fullmatch(value)):
-        value = value.replace(",", "")  # 1,234.56 is allowed by the GIB schematron
-    else:
+    if _ENGLISH.fullmatch(value):
+        value = value.replace(",", "")
+    elif _TURKISH.fullmatch(value):
+        value = value.replace(".", "").replace(",", ".")
+    elif _PLAIN.fullmatch(value):
         value = value.replace(",", ".")
-    try:
-        number = Decimal(value)
-    except InvalidOperation:
-        raise InvoiceError(f"{path or 'amount'}: {raw!r} is not a number") from None
-    if not number.is_finite():
+    else:
         raise InvoiceError(f"{path or 'amount'}: {raw!r} is not a number")
+    number = Decimal(value)
+    if number.adjusted() >= _LARGEST:
+        raise InvoiceError(f"{path or 'amount'}: {raw!r} is not a number an invoice can hold")
     return number
 
 
