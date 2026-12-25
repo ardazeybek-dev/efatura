@@ -130,11 +130,32 @@ def _read_zip(file: str | IO[bytes], name: str, on_error: OnError | None) -> Ite
                 yield from parse_xml(data, label, on_error)
 
 
+def _is_junction(path: str) -> bool:
+    """Whether a folder is a Windows junction. ``os.walk`` follows those, unlike symlinks."""
+    try:
+        tag = getattr(os.lstat(path), "st_reparse_tag", 0)
+    except OSError:
+        return False
+    return tag == 0xA0000003  # IO_REPARSE_TAG_MOUNT_POINT
+
+
+def invoice_files(folder: Path) -> list[Path]:
+    """The .xml and .zip files under ``folder``, in a stable order.
+
+    Links to other folders are not entered, or the same invoice could be read
+    (and added up) more than once.
+    """
+    found: list[Path] = []
+    for here, subfolders, names in os.walk(folder):
+        subfolders[:] = [s for s in subfolders if not _is_junction(os.path.join(here, s))]
+        found += [Path(here, n) for n in names if n.lower().endswith((".xml", ".zip"))]
+    return sorted(path for path in found if path.is_file())
+
+
 def _iter_path(path: Path, on_error: OnError | None) -> Iterator[Invoice]:
     if path.is_dir():
-        for child in sorted(path.rglob("*")):
-            if child.is_file() and child.suffix.lower() in (".xml", ".zip"):
-                yield from _iter_path(child, on_error)
+        for child in invoice_files(path):
+            yield from _iter_path(child, on_error)
         return
     name = str(path)
     with open(path, "rb") as fh:
