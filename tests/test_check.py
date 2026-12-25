@@ -6,7 +6,7 @@ import pytest
 from conftest import BUYER_TCKN, make_invoice
 
 import efatura_tr
-from efatura_tr import ERROR, WARNING
+from efatura_tr import ERROR, WARNING, is_valid_tckn
 
 
 def codes(xml: str) -> set[str]:
@@ -128,3 +128,27 @@ def test_errors_come_first_and_str():
     issues = efatura_tr.check(efatura_tr.read(make_invoice(number="X", customer_id="1111111115")))
     assert issues[0].severity == ERROR
     assert str(issues[0]).startswith("error: invoice number 'X'")
+
+
+@pytest.mark.parametrize(
+    "totals",
+    [
+        {"PrepaidAmount": "100", "PayableAmount": "2462"},
+        {"PayableRoundingAmount": "0.50", "PayableAmount": "2562.50"},
+        {"PrepaidAmount": "100", "PayableRoundingAmount": "-0.50", "PayableAmount": "2461.50"},
+    ],
+)
+def test_prepaid_and_rounding_belong_to_the_payable_amount(totals):
+    assert "totals.payable" not in codes(make_invoice(totals=totals))
+
+    # The same amounts left out of the payable total are a mistake.
+    wrong = {**totals, "PayableAmount": "2562"}
+    assert "totals.payable" in codes(make_invoice(totals=wrong))
+
+
+def test_tckn_check_digits_use_every_digit():
+    valid = "12345678950"
+    assert is_valid_tckn(valid)
+    for i in range(1, 11):
+        changed = valid[:i] + str((int(valid[i]) + 1) % 10) + valid[i + 1 :]
+        assert not is_valid_tckn(changed), changed
